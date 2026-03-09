@@ -1,0 +1,263 @@
+module Debounce exposing
+    ( Debounce
+    , Config
+    , Msg(..)
+    , config
+    , init
+    , push
+    , update
+    , cancel
+    , flush
+    , isPending
+    , pending
+    , withDelay
+    )
+
+{-| Debounce delays an action until input stops arriving for a specified
+duration. Each new input resets the delay timer. Only the most recent input
+fires when the silence period expires.
+
+This is useful for search-as-you-type, auto-save, and other scenarios where
+you want to wait for the user to stop providing input before acting.
+
+# Configuration
+@docs Config, config
+
+# State
+@docs Debounce, Msg, init
+
+# Core Operations
+@docs push, update
+
+# Control
+@docs cancel, flush
+
+# Queries
+@docs isPending, pending
+
+# Modification
+@docs withDelay
+-}
+
+import Basics exposing (Float, Int, Bool, (==), (+), (|>))
+import Maybe exposing (Maybe(..))
+import Platform.Cmd as Cmd exposing (Cmd)
+import Process
+import Task
+
+
+{-| Opaque debounce state stored in your application model.
+Tracks the current sequence number for cancellation and any pending value
+waiting to be emitted after the silence period.
+-}
+type Debounce a
+    = Debounce
+        { sequenceNumber : Int
+        , pending : Maybe a
+        , delay : Float
+        }
+
+
+{-| Configuration for debounce behavior. Create one with `config` and pass it
+to `push`, `update`, and `flush`. The configuration is passed as an argument
+rather than stored in state to avoid circular type references between your
+`Msg` type and the debounce state.
+-}
+type Config a msg
+    = Config
+        { delay : Float
+        , onEmit : a -> msg
+        , toMsg : Msg a -> msg
+        }
+
+
+{-| Internal messages used by the debounce system. Wire these through your
+application's `Msg` type:
+
+    type Msg
+        = DebounceMsg (Debounce.Msg String)
+        | ...
+-}
+type Msg a
+    = Timeout Int
+
+
+{-| Create a debounce configuration.
+
+    debounceConfig =
+        Debounce.config
+            { delay = 300
+            , onEmit = SearchQueryChanged
+            , toMsg = DebounceMsg
+            }
+
+  - `delay` is in milliseconds
+  - `onEmit` converts the debounced value into your application message
+  - `toMsg` wraps internal debounce messages for your `Msg` type
+-}
+config :
+    { delay : Float
+    , onEmit : a -> msg
+    , toMsg : Msg a -> msg
+    }
+    -> Config a msg
+config rec =
+    Config rec
+
+
+{-| Initialize debounce state with a given delay in milliseconds.
+Store this in your model.
+
+    { searchDebounce = Debounce.init 300 }
+-}
+init : Float -> Debounce a
+init delay =
+    Debounce
+        { sequenceNumber = 0
+        , pending = Nothing
+        , delay = delay
+        }
+
+
+{-| Push a new value into the debouncer. This resets the delay timer.
+Returns the updated state and a `Cmd` that schedules the timeout.
+If a previous timeout is pending, it will be ignored when it fires
+because the sequence number will have advanced.
+
+    case msg of
+        SearchInput query ->
+            let
+                ( debounce, cmd ) =
+                    Debounce.push debounceConfig query model.searchDebounce
+            in
+            ( { model | searchInput = query, searchDebounce = debounce }, cmd )
+-}
+push : Config a msg -> a -> Debounce a -> ( Debounce a, Cmd msg )
+push (Config cfg) value (Debounce state) =
+    let
+        newSeq =
+            state.sequenceNumber + 1
+
+        cmd =
+            Process.sleep state.delay
+                |> Task.perform (\_ -> cfg.toMsg (Timeout newSeq))
+    in
+    ( Debounce { state | sequenceNumber = newSeq, pending = Just value }
+    , cmd
+    )
+
+
+{-| Handle internal debounce messages. Call this from your update function.
+When the timeout fires and the sequence number matches (meaning no newer
+input arrived), the pending value is emitted via `onEmit`. Otherwise, the
+timeout is silently ignored.
+
+    case msg of
+        DebounceMsg debounceMsg ->
+            let
+                ( debounce, cmd ) =
+                    Debounce.update debounceConfig debounceMsg model.searchDebounce
+            in
+            ( { model | searchDebounce = debounce }, cmd )
+-}
+update : Config a msg -> Msg a -> Debounce a -> ( Debounce a, Cmd msg )
+update (Config cfg) (Timeout seq) (Debounce state) =
+    if seq == state.sequenceNumber then
+        case state.pending of
+            Just value ->
+                ( Debounce { state | pending = Nothing }
+                , emitCmd cfg.onEmit value
+                )
+
+            Nothing ->
+                ( Debounce state, Cmd.none )
+
+    else
+        ( Debounce state, Cmd.none )
+
+
+{-| Cancel any pending debounced action by discarding the pending value
+and advancing the sequence number so any in-flight timeouts are ignored.
+Use this when the context changes or a component unmounts.
+
+    { model | searchDebounce = Debounce.cancel model.searchDebounce }
+-}
+cancel : Debounce a -> Debounce a
+cancel (Debounce state) =
+    Debounce
+        { state
+            | pending = Nothing
+            , sequenceNumber = state.sequenceNumber + 1
+        }
+
+
+{-| Force immediate emission of the pending value, if any. Returns the
+updated state (with pending cleared) and a `Cmd` containing the emitted
+message. If nothing is pending, the state is unchanged and `Cmd.none`
+is returned.
+
+Use this for "submit" actions where you want the debounced value now.
+
+    case msg of
+        FormSubmit ->
+            let
+                ( debounce, cmd ) =
+                    Debounce.flush debounceConfig model.searchDebounce
+            in
+            ( { model | searchDebounce = debounce }, cmd )
+-}
+flush : Config a msg -> Debounce a -> ( Debounce a, Cmd msg )
+flush (Config cfg) (Debounce state) =
+    case state.pending of
+        Just value ->
+            ( Debounce
+                { state
+                    | pending = Nothing
+                    , sequenceNumber = state.sequenceNumber + 1
+                }
+            , emitCmd cfg.onEmit value
+            )
+
+        Nothing ->
+            ( Debounce state, Cmd.none )
+
+
+{-| Check whether a debounced action is currently pending.
+
+    if Debounce.isPending model.searchDebounce then
+        -- show spinner
+-}
+isPending : Debounce a -> Bool
+isPending (Debounce state) =
+    case state.pending of
+        Just _ ->
+            Basics.True
+
+        Nothing ->
+            Basics.False
+
+
+{-| Get the pending value without emitting it. Returns `Nothing` if no
+value is waiting to be emitted.
+-}
+pending : Debounce a -> Maybe a
+pending (Debounce state) =
+    state.pending
+
+
+{-| Change the delay duration. Takes effect on the next `push`.
+
+    model.searchDebounce
+        |> Debounce.withDelay 500
+-}
+withDelay : Float -> Debounce a -> Debounce a
+withDelay newDelay (Debounce state) =
+    Debounce { state | delay = newDelay }
+
+
+{-| Create a Cmd that emits a value through the onEmit callback.
+Uses Task.succeed and Task.perform to produce the message as a Cmd.
+-}
+emitCmd : (a -> msg) -> a -> Cmd msg
+emitCmd onEmit value =
+    Task.perform (\_ -> onEmit value) (Task.succeed ())

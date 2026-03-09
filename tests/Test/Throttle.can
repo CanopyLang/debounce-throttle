@@ -1,0 +1,764 @@
+module Test.Throttle exposing (main)
+
+import Basics exposing (..)
+import Expect
+import Maybe exposing (Maybe(..))
+import Test exposing (Test, describe, test)
+import Throttle exposing (Edge(..), ThrottleMsg(..))
+import Tuple
+
+
+main : Test
+main =
+    describe "Throttle"
+        [ initTests
+        , leadingPushTests
+        , trailingPushTests
+        , bothPushTests
+        , updateTests
+        , cancelTests
+        , flushTests
+        , isThrottledTests
+        , hasTrailingTests
+        , withIntervalTests
+        , withEdgeTests
+        , sequenceTests
+        ]
+
+
+type TestMsg
+    = Emitted String
+    | ThrottleInternal (Throttle.ThrottleMsg String)
+
+
+leadingConfig : Throttle.ThrottleConfig String TestMsg
+leadingConfig =
+    Throttle.config
+        { interval = 100
+        , edge = Leading
+        , onEmit = Emitted
+        , toMsg = ThrottleInternal
+        }
+
+
+trailingConfig : Throttle.ThrottleConfig String TestMsg
+trailingConfig =
+    Throttle.config
+        { interval = 100
+        , edge = Trailing
+        , onEmit = Emitted
+        , toMsg = ThrottleInternal
+        }
+
+
+bothConfig : Throttle.ThrottleConfig String TestMsg
+bothConfig =
+    Throttle.config
+        { interval = 100
+        , edge = Both
+        , onEmit = Emitted
+        , toMsg = ThrottleInternal
+        }
+
+
+
+-- INIT
+
+
+initTests : Test
+initTests =
+    describe "init"
+        [ test "starts with window open" <|
+            \_ ->
+                Throttle.init 100 Leading
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        , test "starts with no trailing" <|
+            \_ ->
+                Throttle.init 100 Leading
+                    |> Throttle.hasTrailing
+                    |> Expect.equal False
+        , test "trailing edge init" <|
+            \_ ->
+                Throttle.init 200 Trailing
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        , test "both edge init" <|
+            \_ ->
+                Throttle.init 50 Both
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        ]
+
+
+
+-- LEADING PUSH
+
+
+leadingPushTests : Test
+leadingPushTests =
+    describe "push (Leading)"
+        [ test "first push closes window" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "first push does not set trailing" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.hasTrailing
+                    |> Expect.equal False
+        , test "second push during closed window sets trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing d2
+                    |> Expect.equal True
+        , test "third push during closed window replaces trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    d3 =
+                        Throttle.push leadingConfig "c" d2
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing d3
+                    |> Expect.equal True
+        , test "window stays closed after second push" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d2
+                    |> Expect.equal True
+        ]
+
+
+
+-- TRAILING PUSH
+
+
+trailingPushTests : Test
+trailingPushTests =
+    describe "push (Trailing)"
+        [ test "first push closes window" <|
+            \_ ->
+                Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "first push sets trailing" <|
+            \_ ->
+                Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                    |> Tuple.first
+                    |> Throttle.hasTrailing
+                    |> Expect.equal True
+        , test "second push during closed window keeps trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push trailingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing d2
+                    |> Expect.equal True
+        , test "window stays closed after second push" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push trailingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d2
+                    |> Expect.equal True
+        ]
+
+
+
+-- BOTH PUSH
+
+
+bothPushTests : Test
+bothPushTests =
+    describe "push (Both)"
+        [ test "first push closes window" <|
+            \_ ->
+                Throttle.push bothConfig "a" (Throttle.init 100 Both)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "first push does not set trailing" <|
+            \_ ->
+                Throttle.push bothConfig "a" (Throttle.init 100 Both)
+                    |> Tuple.first
+                    |> Throttle.hasTrailing
+                    |> Expect.equal False
+        , test "second push during closed window sets trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push bothConfig "a" (Throttle.init 100 Both)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push bothConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing d2
+                    |> Expect.equal True
+        , test "window stays closed after second push" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push bothConfig "a" (Throttle.init 100 Both)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push bothConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d2
+                    |> Expect.equal True
+        ]
+
+
+
+-- UPDATE
+
+
+updateTests : Test
+updateTests =
+    describe "update"
+        [ test "matching seq with no trailing opens window" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    updated =
+                        Throttle.update leadingConfig (WindowExpired 1) d1
+                            |> Tuple.first
+                in
+                Throttle.isThrottled updated
+                    |> Expect.equal False
+        , test "matching seq with trailing emits and stays closed" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    updated =
+                        Throttle.update leadingConfig (WindowExpired 1) d2
+                            |> Tuple.first
+                in
+                Throttle.isThrottled updated
+                    |> Expect.equal True
+        , test "matching seq with trailing clears trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    updated =
+                        Throttle.update leadingConfig (WindowExpired 1) d2
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing updated
+                    |> Expect.equal False
+        , test "stale seq is ignored" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+                in
+                Throttle.update leadingConfig (WindowExpired 999) d1
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "trailing update: window opens after emit with no new trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                            |> Tuple.first
+
+                    -- Seq 1: window expired, trailing "a" emitted, new window started
+                    updated =
+                        Throttle.update trailingConfig (WindowExpired 1) d1
+                            |> Tuple.first
+
+                    -- Seq 2: new window expired, no trailing, window opens
+                    final =
+                        Throttle.update trailingConfig (WindowExpired 2) updated
+                            |> Tuple.first
+                in
+                Throttle.isThrottled final
+                    |> Expect.equal False
+        , test "trailing update: trailing value is emitted and cleared" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                            |> Tuple.first
+
+                    updated =
+                        Throttle.update trailingConfig (WindowExpired 1) d1
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing updated
+                    |> Expect.equal False
+        ]
+
+
+
+-- CANCEL
+
+
+cancelTests : Test
+cancelTests =
+    describe "cancel"
+        [ test "reopens window" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.cancel
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        , test "clears trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.cancel d2
+                    |> Throttle.hasTrailing
+                    |> Expect.equal False
+        , test "on fresh state is no-op" <|
+            \_ ->
+                Throttle.cancel (Throttle.init 100 Leading)
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        , test "makes previous window expiry stale" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    cancelled =
+                        Throttle.cancel d1
+
+                    updated =
+                        Throttle.update leadingConfig (WindowExpired 1) cancelled
+                            |> Tuple.first
+                in
+                Throttle.isThrottled updated
+                    |> Expect.equal False
+        , test "push after cancel works normally" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    cancelled =
+                        Throttle.cancel d1
+
+                    d2 =
+                        Throttle.push leadingConfig "b" cancelled
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d2
+                    |> Expect.equal True
+        , test "double cancel is safe" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.cancel
+                    |> Throttle.cancel
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        ]
+
+
+
+-- FLUSH
+
+
+flushTests : Test
+flushTests =
+    describe "flush"
+        [ test "with trailing value clears trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    flushed =
+                        Throttle.flush leadingConfig d2
+                            |> Tuple.first
+                in
+                Throttle.hasTrailing flushed
+                    |> Expect.equal False
+        , test "with trailing value opens window" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    flushed =
+                        Throttle.flush leadingConfig d2
+                            |> Tuple.first
+                in
+                Throttle.isThrottled flushed
+                    |> Expect.equal False
+        , test "without trailing is no-op" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    flushed =
+                        Throttle.flush leadingConfig d1
+                            |> Tuple.first
+                in
+                Throttle.isThrottled flushed
+                    |> Expect.equal True
+        , test "on fresh state is no-op" <|
+            \_ ->
+                Throttle.flush leadingConfig (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        , test "flush makes previous window expiry stale" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    flushed =
+                        Throttle.flush leadingConfig d2
+                            |> Tuple.first
+
+                    updated =
+                        Throttle.update leadingConfig (WindowExpired 1) flushed
+                            |> Tuple.first
+                in
+                Throttle.isThrottled updated
+                    |> Expect.equal False
+        ]
+
+
+
+-- ISTHROTTLED
+
+
+isThrottledTests : Test
+isThrottledTests =
+    describe "isThrottled"
+        [ test "False for fresh state" <|
+            \_ ->
+                Throttle.isThrottled (Throttle.init 100 Leading)
+                    |> Expect.equal False
+        , test "True after leading push" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "True after trailing push" <|
+            \_ ->
+                Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "True after both push" <|
+            \_ ->
+                Throttle.push bothConfig "a" (Throttle.init 100 Both)
+                    |> Tuple.first
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "False after cancel" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.cancel
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        ]
+
+
+
+-- HASTRAILING
+
+
+hasTrailingTests : Test
+hasTrailingTests =
+    describe "hasTrailing"
+        [ test "False for fresh state" <|
+            \_ ->
+                Throttle.hasTrailing (Throttle.init 100 Leading)
+                    |> Expect.equal False
+        , test "False after single leading push" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.hasTrailing
+                    |> Expect.equal False
+        , test "True after trailing push" <|
+            \_ ->
+                Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                    |> Tuple.first
+                    |> Throttle.hasTrailing
+                    |> Expect.equal True
+        , test "True after second leading push" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+                in
+                Throttle.push leadingConfig "b" d1
+                    |> Tuple.first
+                    |> Throttle.hasTrailing
+                    |> Expect.equal True
+        , test "False after cancel" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.cancel d2
+                    |> Throttle.hasTrailing
+                    |> Expect.equal False
+        ]
+
+
+
+-- WITHINTERVAL
+
+
+withIntervalTests : Test
+withIntervalTests =
+    describe "withInterval"
+        [ test "preserves throttled state" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.withInterval 200
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "preserves trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.withInterval 500 d2
+                    |> Throttle.hasTrailing
+                    |> Expect.equal True
+        , test "fresh state stays non-throttled" <|
+            \_ ->
+                Throttle.withInterval 999 (Throttle.init 100 Leading)
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        ]
+
+
+
+-- WITHEDGE
+
+
+withEdgeTests : Test
+withEdgeTests =
+    describe "withEdge"
+        [ test "preserves throttled state" <|
+            \_ ->
+                Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                    |> Tuple.first
+                    |> Throttle.withEdge Trailing
+                    |> Throttle.isThrottled
+                    |> Expect.equal True
+        , test "preserves trailing" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+                in
+                Throttle.withEdge Both d2
+                    |> Throttle.hasTrailing
+                    |> Expect.equal True
+        , test "fresh state stays non-throttled" <|
+            \_ ->
+                Throttle.withEdge Both (Throttle.init 100 Leading)
+                    |> Throttle.isThrottled
+                    |> Expect.equal False
+        ]
+
+
+
+-- SEQUENCE
+
+
+sequenceTests : Test
+sequenceTests =
+    describe "sequence number behavior"
+        [ test "full leading cycle: push, expire, push again" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.update leadingConfig (WindowExpired 1) d1
+                            |> Tuple.first
+
+                    d3 =
+                        Throttle.push leadingConfig "b" d2
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d3
+                    |> Expect.equal True
+        , test "full trailing cycle: push, expire, window opens" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push trailingConfig "a" (Throttle.init 100 Trailing)
+                            |> Tuple.first
+
+                    -- Seq 1 expires, trailing "a" is emitted, new window opens
+                    d2 =
+                        Throttle.update trailingConfig (WindowExpired 1) d1
+                            |> Tuple.first
+
+                    -- Seq 2 expires (from the re-emit), no trailing, window opens
+                    d3 =
+                        Throttle.update trailingConfig (WindowExpired 2) d2
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d3
+                    |> Expect.equal False
+        , test "leading with trailing: push, push, expire, expire" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    -- Seq 1 expires, trailing "b" emitted, new window started (seq 2)
+                    d3 =
+                        Throttle.update leadingConfig (WindowExpired 1) d2
+                            |> Tuple.first
+
+                    -- Seq 2 expires, no trailing, window opens
+                    d4 =
+                        Throttle.update leadingConfig (WindowExpired 2) d3
+                            |> Tuple.first
+                in
+                Throttle.isThrottled d4
+                    |> Expect.equal False
+        , test "cancel invalidates all pending expirations" <|
+            \_ ->
+                let
+                    d1 =
+                        Throttle.push leadingConfig "a" (Throttle.init 100 Leading)
+                            |> Tuple.first
+
+                    d2 =
+                        Throttle.push leadingConfig "b" d1
+                            |> Tuple.first
+
+                    cancelled =
+                        Throttle.cancel d2
+
+                    -- Both seq 1 should be stale
+                    u1 =
+                        Throttle.update leadingConfig (WindowExpired 1) cancelled
+                            |> Tuple.first
+                in
+                Throttle.isThrottled u1
+                    |> Expect.equal False
+        ]

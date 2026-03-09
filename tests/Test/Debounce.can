@@ -1,0 +1,628 @@
+module Test.Debounce exposing (main)
+
+import Basics exposing (..)
+import Debounce exposing (Msg(..))
+import Expect
+import Maybe exposing (Maybe(..))
+import Test exposing (Test, describe, test)
+import Tuple
+
+
+main : Test
+main =
+    describe "Debounce"
+        [ initTests
+        , pushStateTests
+        , updateStateTests
+        , cancelTests
+        , flushTests
+        , isPendingTests
+        , pendingTests
+        , withDelayTests
+        , sequenceNumberTests
+        ]
+
+
+type TestMsg
+    = Emitted String
+    | DebounceInternal (Debounce.Msg String)
+
+
+testConfig : Debounce.Config String TestMsg
+testConfig =
+    Debounce.config
+        { delay = 300
+        , onEmit = Emitted
+        , toMsg = DebounceInternal
+        }
+
+
+type IntMsg
+    = IntEmitted Int
+    | IntDebounceInternal (Debounce.Msg Int)
+
+
+intConfig : Debounce.Config Int IntMsg
+intConfig =
+    Debounce.config
+        { delay = 500
+        , onEmit = IntEmitted
+        , toMsg = IntDebounceInternal
+        }
+
+
+
+-- INIT
+
+
+initTests : Test
+initTests =
+    describe "init"
+        [ test "starts with no pending value" <|
+            \_ ->
+                Debounce.init 300
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "pending returns Nothing initially" <|
+            \_ ->
+                Debounce.init 300
+                    |> Debounce.pending
+                    |> Expect.equal Nothing
+        , test "works with zero delay" <|
+            \_ ->
+                Debounce.init 0
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "works with large delay" <|
+            \_ ->
+                Debounce.init 999999
+                    |> Debounce.pending
+                    |> Expect.equal Nothing
+        ]
+
+
+
+-- PUSH STATE
+
+
+pushStateTests : Test
+pushStateTests =
+    describe "push (state changes)"
+        [ test "sets pending value" <|
+            \_ ->
+                Debounce.push testConfig "hello" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.pending
+                    |> Expect.equal (Just "hello")
+        , test "sets isPending to True" <|
+            \_ ->
+                Debounce.push testConfig "hello" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.isPending
+                    |> Expect.equal True
+        , test "second push replaces pending value" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "second" d1
+                            |> Tuple.first
+                in
+                Debounce.pending d2
+                    |> Expect.equal (Just "second")
+        , test "third push replaces again" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "a" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "b" d1
+                            |> Tuple.first
+
+                    d3 =
+                        Debounce.push testConfig "c" d2
+                            |> Tuple.first
+                in
+                Debounce.pending d3
+                    |> Expect.equal (Just "c")
+        , test "push with int values" <|
+            \_ ->
+                Debounce.push intConfig 42 (Debounce.init 500)
+                    |> Tuple.first
+                    |> Debounce.pending
+                    |> Expect.equal (Just 42)
+        , test "push with empty string" <|
+            \_ ->
+                Debounce.push testConfig "" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.pending
+                    |> Expect.equal (Just "")
+        ]
+
+
+
+-- UPDATE STATE
+
+
+updateStateTests : Test
+updateStateTests =
+    describe "update (state changes)"
+        [ test "matching seq clears pending" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 1) deb
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal False
+        , test "matching seq clears pending value to Nothing" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 1) deb
+                            |> Tuple.first
+                in
+                Debounce.pending updated
+                    |> Expect.equal Nothing
+        , test "stale seq preserves pending" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "second" d1
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 1) d2
+                            |> Tuple.first
+                in
+                Debounce.pending updated
+                    |> Expect.equal (Just "second")
+        , test "stale seq keeps isPending true" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "second" d1
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 1) d2
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal True
+        , test "current seq after two pushes clears" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "second" d1
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 2) d2
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal False
+        , test "timeout on init state with seq 0 is no-op" <|
+            \_ ->
+                Debounce.update testConfig (Timeout 0) (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "push after emit works" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.update testConfig (Timeout 1) d1
+                            |> Tuple.first
+
+                    d3 =
+                        Debounce.push testConfig "second" d2
+                            |> Tuple.first
+                in
+                Debounce.pending d3
+                    |> Expect.equal (Just "second")
+        , test "future seq number is ignored" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 999) deb
+                            |> Tuple.first
+                in
+                Debounce.pending updated
+                    |> Expect.equal (Just "hello")
+        ]
+
+
+
+-- CANCEL
+
+
+cancelTests : Test
+cancelTests =
+    describe "cancel"
+        [ test "clears pending value" <|
+            \_ ->
+                Debounce.push testConfig "hello" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.cancel
+                    |> Debounce.pending
+                    |> Expect.equal Nothing
+        , test "sets isPending to False" <|
+            \_ ->
+                Debounce.push testConfig "hello" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.cancel
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "makes previous timeout stale" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    cancelled =
+                        Debounce.cancel deb
+
+                    updated =
+                        Debounce.update testConfig (Timeout 1) cancelled
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal False
+        , test "on fresh state is no-op" <|
+            \_ ->
+                Debounce.cancel (Debounce.init 300)
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "push after cancel works" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    cancelled =
+                        Debounce.cancel deb
+
+                    d2 =
+                        Debounce.push testConfig "second" cancelled
+                            |> Tuple.first
+                in
+                Debounce.pending d2
+                    |> Expect.equal (Just "second")
+        , test "double cancel is safe" <|
+            \_ ->
+                Debounce.push testConfig "x" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.cancel
+                    |> Debounce.cancel
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        ]
+
+
+
+-- FLUSH
+
+
+flushTests : Test
+flushTests =
+    describe "flush"
+        [ test "clears isPending" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    flushed =
+                        Debounce.flush testConfig deb
+                            |> Tuple.first
+                in
+                Debounce.isPending flushed
+                    |> Expect.equal False
+        , test "on empty state is no-op" <|
+            \_ ->
+                Debounce.flush testConfig (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "clears pending value to Nothing" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    flushed =
+                        Debounce.flush testConfig deb
+                            |> Tuple.first
+                in
+                Debounce.pending flushed
+                    |> Expect.equal Nothing
+        , test "makes previous timeout stale" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "hello" (Debounce.init 300)
+                            |> Tuple.first
+
+                    flushed =
+                        Debounce.flush testConfig deb
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 1) flushed
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal False
+        , test "push after flush works" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "first" (Debounce.init 300)
+                            |> Tuple.first
+
+                    flushed =
+                        Debounce.flush testConfig deb
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "new" flushed
+                            |> Tuple.first
+                in
+                Debounce.pending d2
+                    |> Expect.equal (Just "new")
+        , test "flush after flush on empty is safe" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "x" (Debounce.init 300)
+                            |> Tuple.first
+
+                    f1 =
+                        Debounce.flush testConfig deb
+                            |> Tuple.first
+
+                    f2 =
+                        Debounce.flush testConfig f1
+                            |> Tuple.first
+                in
+                Debounce.isPending f2
+                    |> Expect.equal False
+        ]
+
+
+
+-- ISPENDING
+
+
+isPendingTests : Test
+isPendingTests =
+    describe "isPending"
+        [ test "False for fresh state" <|
+            \_ ->
+                Debounce.isPending (Debounce.init 300)
+                    |> Expect.equal False
+        , test "True after push" <|
+            \_ ->
+                Debounce.push testConfig "x" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.isPending
+                    |> Expect.equal True
+        , test "False after successful emit" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "x" (Debounce.init 300)
+                            |> Tuple.first
+                in
+                Debounce.update testConfig (Timeout 1) deb
+                    |> Tuple.first
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        ]
+
+
+
+-- PENDING
+
+
+pendingTests : Test
+pendingTests =
+    describe "pending"
+        [ test "Nothing for fresh state" <|
+            \_ ->
+                Debounce.pending (Debounce.init 100)
+                    |> Expect.equal Nothing
+        , test "Just value after push" <|
+            \_ ->
+                Debounce.push testConfig "val" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.pending
+                    |> Expect.equal (Just "val")
+        , test "latest value after multiple pushes" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "a" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "b" d1
+                            |> Tuple.first
+
+                    d3 =
+                        Debounce.push testConfig "c" d2
+                            |> Tuple.first
+                in
+                Debounce.pending d3
+                    |> Expect.equal (Just "c")
+        , test "Nothing after successful emit" <|
+            \_ ->
+                let
+                    deb =
+                        Debounce.push testConfig "x" (Debounce.init 300)
+                            |> Tuple.first
+                in
+                Debounce.update testConfig (Timeout 1) deb
+                    |> Tuple.first
+                    |> Debounce.pending
+                    |> Expect.equal Nothing
+        ]
+
+
+
+-- WITHDELAY
+
+
+withDelayTests : Test
+withDelayTests =
+    describe "withDelay"
+        [ test "preserves pending state" <|
+            \_ ->
+                Debounce.push testConfig "x" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.withDelay 500
+                    |> Debounce.isPending
+                    |> Expect.equal True
+        , test "preserves pending value" <|
+            \_ ->
+                Debounce.push testConfig "hello" (Debounce.init 300)
+                    |> Tuple.first
+                    |> Debounce.withDelay 1000
+                    |> Debounce.pending
+                    |> Expect.equal (Just "hello")
+        , test "fresh state stays non-pending" <|
+            \_ ->
+                Debounce.withDelay 999 (Debounce.init 300)
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        , test "can set to zero" <|
+            \_ ->
+                Debounce.withDelay 0 (Debounce.init 300)
+                    |> Debounce.isPending
+                    |> Expect.equal False
+        ]
+
+
+
+-- SEQUENCE NUMBER TESTS
+
+
+sequenceNumberTests : Test
+sequenceNumberTests =
+    describe "sequence number behavior"
+        [ test "many pushes followed by latest timeout emits" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "a" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "b" d1
+                            |> Tuple.first
+
+                    d3 =
+                        Debounce.push testConfig "c" d2
+                            |> Tuple.first
+
+                    d4 =
+                        Debounce.push testConfig "d" d3
+                            |> Tuple.first
+
+                    d5 =
+                        Debounce.push testConfig "e" d4
+                            |> Tuple.first
+
+                    updated =
+                        Debounce.update testConfig (Timeout 5) d5
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal False
+        , test "intermediate timeouts are all stale" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "a" (Debounce.init 300)
+                            |> Tuple.first
+
+                    d2 =
+                        Debounce.push testConfig "b" d1
+                            |> Tuple.first
+
+                    d3 =
+                        Debounce.push testConfig "c" d2
+                            |> Tuple.first
+
+                    u1 =
+                        Debounce.update testConfig (Timeout 1) d3
+                            |> Tuple.first
+
+                    u2 =
+                        Debounce.update testConfig (Timeout 2) u1
+                            |> Tuple.first
+                in
+                Debounce.pending u2
+                    |> Expect.equal (Just "c")
+        , test "cancel then push starts fresh sequence" <|
+            \_ ->
+                let
+                    d1 =
+                        Debounce.push testConfig "old" (Debounce.init 300)
+                            |> Tuple.first
+
+                    cancelled =
+                        Debounce.cancel d1
+
+                    d2 =
+                        Debounce.push testConfig "new" cancelled
+                            |> Tuple.first
+
+                    -- After init(seq=0) -> push(seq=1) -> cancel(seq=2) -> push(seq=3)
+                    updated =
+                        Debounce.update testConfig (Timeout 3) d2
+                            |> Tuple.first
+                in
+                Debounce.isPending updated
+                    |> Expect.equal False
+        ]

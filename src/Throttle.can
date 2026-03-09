@@ -1,0 +1,399 @@
+module Throttle exposing
+    ( Throttle
+    , Edge(..)
+    , ThrottleConfig
+    , ThrottleMsg(..)
+    , config
+    , init
+    , push
+    , update
+    , cancel
+    , flush
+    , isThrottled
+    , hasTrailing
+    , withInterval
+    , withEdge
+    )
+
+{-| Rate limiting for The Elm Architecture. Ensures an action fires at most
+once per time window. Supports leading edge (fire immediately), trailing edge
+(fire after window closes), and both.
+
+Use this for resize handlers, scroll handlers, button click protection, and
+other scenarios where you need to limit the rate of an action.
+
+# Configuration
+@docs ThrottleConfig, Edge, config
+
+# State
+@docs Throttle, ThrottleMsg, init
+
+# Core Operations
+@docs push, update
+
+# Control
+@docs cancel, flush
+
+# Queries
+@docs isThrottled, hasTrailing
+
+# Modification
+@docs withInterval, withEdge
+-}
+
+import Basics exposing (Float, Int, Bool(..), (==), (+), (|>), not)
+import Maybe exposing (Maybe(..))
+import Platform.Cmd as Cmd exposing (Cmd)
+import Process
+import Task
+
+
+{-| Opaque throttle state stored in your application model.
+Tracks whether the throttle window is open, any trailing value queued
+during a closed window, and the sequence number for cancellation.
+-}
+type Throttle a
+    = Throttle
+        { windowOpen : Bool
+        , trailing : Maybe a
+        , sequenceNumber : Int
+        , interval : Float
+        , edge : Edge
+        }
+
+
+{-| Which edge(s) of the throttle window trigger emission.
+
+  - `Leading` fires immediately on first input, then suppresses for the duration
+  - `Trailing` accumulates inputs and fires the latest when the window closes
+  - `Both` fires immediately on first input AND fires trailing when window closes
+-}
+type Edge
+    = Leading
+    | Trailing
+    | Both
+
+
+{-| Configuration for throttle behavior. Create with `config` and pass to
+`push`, `update`, and `flush`.
+-}
+type ThrottleConfig a msg
+    = ThrottleConfig
+        { interval : Float
+        , edge : Edge
+        , onEmit : a -> msg
+        , toMsg : ThrottleMsg a -> msg
+        }
+
+
+{-| Internal messages used by the throttle system. Wire these through your
+application's `Msg` type:
+
+    type Msg
+        = ThrottleMsg (Throttle.ThrottleMsg Size)
+        | ...
+-}
+type ThrottleMsg a
+    = WindowExpired Int
+
+
+{-| Create a throttle configuration.
+
+    throttleConfig =
+        Throttle.config
+            { interval = 100
+            , edge = Throttle.Leading
+            , onEmit = ResizeHandled
+            , toMsg = ThrottleMsg
+            }
+
+  - `interval` is in milliseconds
+  - `edge` determines when to emit (Leading, Trailing, or Both)
+  - `onEmit` converts the throttled value into your application message
+  - `toMsg` wraps internal throttle messages for your `Msg` type
+-}
+config :
+    { interval : Float
+    , edge : Edge
+    , onEmit : a -> msg
+    , toMsg : ThrottleMsg a -> msg
+    }
+    -> ThrottleConfig a msg
+config rec =
+    ThrottleConfig rec
+
+
+{-| Initialize throttle state with a given interval in milliseconds
+and edge behavior. Store this in your model.
+
+    { resizeThrottle = Throttle.init 100 Throttle.Leading }
+-}
+init : Float -> Edge -> Throttle a
+init interval edge =
+    Throttle
+        { windowOpen = True
+        , trailing = Nothing
+        , sequenceNumber = 0
+        , interval = interval
+        , edge = edge
+        }
+
+
+{-| Push a value into the throttle.
+
+The behavior depends on the edge configuration and window state:
+
+  - **Leading**: If window is open, emit immediately and close window.
+    If closed, store as trailing.
+  - **Trailing**: Store value, close window if open, schedule emission.
+  - **Both**: If open, emit immediately (leading) and close window.
+    If closed, store as trailing for emission when window reopens.
+
+    case msg of
+        WindowResized width height ->
+            let
+                ( throttle, cmd ) =
+                    Throttle.push throttleConfig size model.resizeThrottle
+            in
+            ( { model | resizeThrottle = throttle }, cmd )
+-}
+push : ThrottleConfig a msg -> a -> Throttle a -> ( Throttle a, Cmd msg )
+push (ThrottleConfig cfg) value (Throttle state) =
+    case state.edge of
+        Leading ->
+            pushLeading cfg value state
+
+        Trailing ->
+            pushTrailing cfg value state
+
+        Both ->
+            pushBoth cfg value state
+
+
+{-| Handle leading-edge push: emit immediately when window is open,
+store as trailing when window is closed.
+-}
+pushLeading :
+    { interval : Float, edge : Edge, onEmit : a -> msg, toMsg : ThrottleMsg a -> msg }
+    -> a
+    -> { windowOpen : Bool, trailing : Maybe a, sequenceNumber : Int, interval : Float, edge : Edge }
+    -> ( Throttle a, Cmd msg )
+pushLeading cfg value state =
+    if state.windowOpen then
+        let
+            newSeq =
+                state.sequenceNumber + 1
+
+            windowCmd =
+                scheduleWindowExpiry cfg.toMsg state.interval newSeq
+        in
+        ( Throttle { state | windowOpen = False, trailing = Nothing, sequenceNumber = newSeq }
+        , Cmd.batch [ emitCmd cfg.onEmit value, windowCmd ]
+        )
+
+    else
+        ( Throttle { state | trailing = Just value }
+        , Cmd.none
+        )
+
+
+{-| Handle trailing-edge push: store value, close window if open,
+schedule emission at window end.
+-}
+pushTrailing :
+    { interval : Float, edge : Edge, onEmit : a -> msg, toMsg : ThrottleMsg a -> msg }
+    -> a
+    -> { windowOpen : Bool, trailing : Maybe a, sequenceNumber : Int, interval : Float, edge : Edge }
+    -> ( Throttle a, Cmd msg )
+pushTrailing cfg value state =
+    if state.windowOpen then
+        let
+            newSeq =
+                state.sequenceNumber + 1
+
+            windowCmd =
+                scheduleWindowExpiry cfg.toMsg state.interval newSeq
+        in
+        ( Throttle { state | windowOpen = False, trailing = Just value, sequenceNumber = newSeq }
+        , windowCmd
+        )
+
+    else
+        ( Throttle { state | trailing = Just value }
+        , Cmd.none
+        )
+
+
+{-| Handle both-edge push: emit immediately when window is open (leading),
+store as trailing when closed, emit trailing when window reopens.
+-}
+pushBoth :
+    { interval : Float, edge : Edge, onEmit : a -> msg, toMsg : ThrottleMsg a -> msg }
+    -> a
+    -> { windowOpen : Bool, trailing : Maybe a, sequenceNumber : Int, interval : Float, edge : Edge }
+    -> ( Throttle a, Cmd msg )
+pushBoth cfg value state =
+    if state.windowOpen then
+        let
+            newSeq =
+                state.sequenceNumber + 1
+
+            windowCmd =
+                scheduleWindowExpiry cfg.toMsg state.interval newSeq
+        in
+        ( Throttle { state | windowOpen = False, trailing = Nothing, sequenceNumber = newSeq }
+        , Cmd.batch [ emitCmd cfg.onEmit value, windowCmd ]
+        )
+
+    else
+        ( Throttle { state | trailing = Just value }
+        , Cmd.none
+        )
+
+
+{-| Handle internal throttle messages. Call this from your update function.
+When the window expires, trailing values are emitted if present, and the
+window state is updated accordingly.
+
+    case msg of
+        ThrottleMsg throttleMsg ->
+            let
+                ( throttle, cmd ) =
+                    Throttle.update throttleConfig throttleMsg model.resizeThrottle
+            in
+            ( { model | resizeThrottle = throttle }, cmd )
+-}
+update : ThrottleConfig a msg -> ThrottleMsg a -> Throttle a -> ( Throttle a, Cmd msg )
+update (ThrottleConfig cfg) (WindowExpired seq) (Throttle state) =
+    if seq == state.sequenceNumber then
+        case state.trailing of
+            Just value ->
+                handleTrailingOnExpiry cfg value state
+
+            Nothing ->
+                ( Throttle { state | windowOpen = True }
+                , Cmd.none
+                )
+
+    else
+        ( Throttle state, Cmd.none )
+
+
+{-| When the window expires and there is a trailing value, emit it
+and schedule a new window if needed for the edge configuration.
+-}
+handleTrailingOnExpiry :
+    { interval : Float, edge : Edge, onEmit : a -> msg, toMsg : ThrottleMsg a -> msg }
+    -> a
+    -> { windowOpen : Bool, trailing : Maybe a, sequenceNumber : Int, interval : Float, edge : Edge }
+    -> ( Throttle a, Cmd msg )
+handleTrailingOnExpiry cfg value state =
+    let
+        newSeq =
+            state.sequenceNumber + 1
+
+        windowCmd =
+            scheduleWindowExpiry cfg.toMsg state.interval newSeq
+    in
+    ( Throttle { state | trailing = Nothing, sequenceNumber = newSeq, windowOpen = False }
+    , Cmd.batch [ emitCmd cfg.onEmit value, windowCmd ]
+    )
+
+
+{-| Cancel any pending throttled action and reopen the window.
+Advances the sequence number to ignore in-flight window expiry messages.
+
+    { model | resizeThrottle = Throttle.cancel model.resizeThrottle }
+-}
+cancel : Throttle a -> Throttle a
+cancel (Throttle state) =
+    Throttle
+        { state
+            | windowOpen = True
+            , trailing = Nothing
+            , sequenceNumber = state.sequenceNumber + 1
+        }
+
+
+{-| Force immediate emission of any trailing value. Returns the
+updated state and a `Cmd` containing the emitted message. If no
+trailing value is queued, the state is unchanged and `Cmd.none`
+is returned.
+
+    case msg of
+        FlushThrottle ->
+            let
+                ( throttle, cmd ) =
+                    Throttle.flush throttleConfig model.resizeThrottle
+            in
+            ( { model | resizeThrottle = throttle }, cmd )
+-}
+flush : ThrottleConfig a msg -> Throttle a -> ( Throttle a, Cmd msg )
+flush (ThrottleConfig cfg) (Throttle state) =
+    case state.trailing of
+        Just value ->
+            ( Throttle
+                { state
+                    | trailing = Nothing
+                    , windowOpen = True
+                    , sequenceNumber = state.sequenceNumber + 1
+                }
+            , emitCmd cfg.onEmit value
+            )
+
+        Nothing ->
+            ( Throttle state, Cmd.none )
+
+
+{-| Check whether the throttle window is currently closed (rate-limiting).
+Returns `True` when additional inputs are being suppressed or queued.
+-}
+isThrottled : Throttle a -> Bool
+isThrottled (Throttle state) =
+    not state.windowOpen
+
+
+{-| Check whether a trailing value is queued for emission when the
+window reopens.
+-}
+hasTrailing : Throttle a -> Bool
+hasTrailing (Throttle state) =
+    case state.trailing of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+{-| Change the interval duration. Takes effect on the next `push`.
+
+    model.resizeThrottle
+        |> Throttle.withInterval 200
+-}
+withInterval : Float -> Throttle a -> Throttle a
+withInterval newInterval (Throttle state) =
+    Throttle { state | interval = newInterval }
+
+
+{-| Change the edge behavior. Takes effect on the next `push`.
+
+    model.resizeThrottle
+        |> Throttle.withEdge Throttle.Both
+-}
+withEdge : Edge -> Throttle a -> Throttle a
+withEdge newEdge (Throttle state) =
+    Throttle { state | edge = newEdge }
+
+
+{-| Create a Cmd that emits a value through the onEmit callback. -}
+emitCmd : (a -> msg) -> a -> Cmd msg
+emitCmd onEmit value =
+    Task.perform (\_ -> onEmit value) (Task.succeed ())
+
+
+{-| Schedule a window expiry notification after the given interval. -}
+scheduleWindowExpiry : (ThrottleMsg a -> msg) -> Float -> Int -> Cmd msg
+scheduleWindowExpiry toMsg interval seq =
+    Process.sleep interval
+        |> Task.perform (\_ -> toMsg (WindowExpired seq))
